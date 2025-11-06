@@ -11,5 +11,18 @@ __pycache__/
 # MyPy cache
 .mypy_cache/
 
+# Log files
+*.log
+logs/
+# Jupyter notebook checkpoints
+.ipynb_checkpoints/
+# Build artifacts
+build/
+dist/
+*.egg-info/
+# Additional output directories
+results/
+analysis/
 
 tiled_models/
+output/
