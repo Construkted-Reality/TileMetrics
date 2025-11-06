@@ -1,0 +1,15 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+# Virtual environment
+.venv/
+.env
+# Test cache
+.pytest_cache/
+# Coverage data
+.coverage
+# MyPy cache
+.mypy_cache/
+
+
+tiled_models/
