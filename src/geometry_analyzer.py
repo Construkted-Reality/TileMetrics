@@ -49,6 +49,9 @@ def extract_mesh_data(gltf: GLTF2) -> List[MeshData]:
     if gltf.meshes is None:
         return meshes
 
+    # Track used bufferViews to avoid conflicts in inference
+    used_bufferviews = set()
+
     # Process each mesh
     for mesh in gltf.meshes:
         for primitive in mesh.primitives:
@@ -57,7 +60,7 @@ def extract_mesh_data(gltf: GLTF2) -> List[MeshData]:
                 continue
 
             position_accessor_idx = primitive.attributes.POSITION
-            positions = _extract_accessor_data(gltf, position_accessor_idx)
+            positions = _extract_accessor_data(gltf, position_accessor_idx, used_bufferviews)
 
             if positions is None or len(positions) == 0:
                 continue
@@ -66,7 +69,7 @@ def extract_mesh_data(gltf: GLTF2) -> List[MeshData]:
 
             # Extract indices
             if primitive.indices is not None:
-                indices = _extract_accessor_data(gltf, primitive.indices)
+                indices = _extract_accessor_data(gltf, primitive.indices, used_bufferviews)
                 if indices is None:
                     continue
                 # Reshape to triangles
@@ -82,7 +85,7 @@ def extract_mesh_data(gltf: GLTF2) -> List[MeshData]:
                 hasattr(primitive.attributes, "TEXCOORD_0")
                 and primitive.attributes.TEXCOORD_0 is not None
             ):
-                uvs = _extract_accessor_data(gltf, primitive.attributes.TEXCOORD_0)
+                uvs = _extract_accessor_data(gltf, primitive.attributes.TEXCOORD_0, used_bufferviews)
                 if uvs is not None:
                     uvs = uvs.reshape(-1, 2)
 
@@ -92,7 +95,7 @@ def extract_mesh_data(gltf: GLTF2) -> List[MeshData]:
                 hasattr(primitive.attributes, "NORMAL")
                 and primitive.attributes.NORMAL is not None
             ):
-                normals = _extract_accessor_data(gltf, primitive.attributes.NORMAL)
+                normals = _extract_accessor_data(gltf, primitive.attributes.NORMAL, used_bufferviews)
                 if normals is not None:
                     normals = normals.reshape(-1, 3)
 
@@ -104,13 +107,125 @@ def extract_mesh_data(gltf: GLTF2) -> List[MeshData]:
     return meshes
 
 
-def _extract_accessor_data(gltf: GLTF2, accessor_idx: int) -> Optional[np.ndarray]:
+def _infer_bufferview_for_accessor(
+    gltf: GLTF2, accessor_idx: int, used_bufferviews: Optional[set] = None
+) -> Optional[int]:
+    """
+    Attempt to infer the correct bufferView for an accessor without one.
+    
+    This is a heuristic approach for handling malformed glTF files where
+    accessor.bufferView is None but buffer data exists.
+    
+    Args:
+        gltf: GLTF2 object
+        accessor_idx: Index of the accessor
+        used_bufferviews: Set of bufferView indices already assigned (to avoid reuse)
+        
+    Returns:
+        Inferred bufferView index, or None if inference fails
+        
+    Strategy:
+        1. Calculate expected byte size for accessor
+        2. Find bufferView with closest matching size (not just larger)
+        3. Check if data type alignment is correct
+        4. Prefer unused bufferViews to avoid conflicts
+    """
+    if accessor_idx >= len(gltf.accessors):
+        return None
+        
+    if used_bufferviews is None:
+        used_bufferviews = set()
+        
+    accessor = gltf.accessors[accessor_idx]
+    
+    # Component sizes in bytes
+    component_type_map = {
+        5120: 1,  # BYTE
+        5121: 1,  # UNSIGNED_BYTE
+        5122: 2,  # SHORT
+        5123: 2,  # UNSIGNED_SHORT
+        5125: 4,  # UNSIGNED_INT
+        5126: 4,  # FLOAT
+    }
+    
+    # Number of components per type
+    type_component_count = {
+        "SCALAR": 1,
+        "VEC2": 2,
+        "VEC3": 3,
+        "VEC4": 4,
+        "MAT2": 4,
+        "MAT3": 9,
+        "MAT4": 16,
+    }
+    
+    # Calculate expected size
+    component_size = component_type_map.get(accessor.componentType, 0)
+    component_count = type_component_count.get(accessor.type, 0)
+    
+    if component_size == 0 or component_count == 0:
+        return None
+        
+    expected_size = accessor.count * component_count * component_size
+    
+    # Find matching bufferView
+    if gltf.bufferViews is None:
+        return None
+    
+    # Find best match: prefer exact size match, then closest larger size
+    best_match = None
+    best_size_diff = float('inf')
+    
+    for bv_idx, buffer_view in enumerate(gltf.bufferViews):
+        # Skip if already used
+        if bv_idx in used_bufferviews:
+            continue
+            
+        # Check if size is sufficient
+        if buffer_view.byteLength >= expected_size:
+            # Check alignment (offset should be divisible by component size)
+            offset = buffer_view.byteOffset or 0
+            if offset % component_size == 0:
+                # Calculate size difference
+                size_diff = buffer_view.byteLength - expected_size
+                
+                # Prefer closer matches
+                if size_diff < best_size_diff:
+                    best_size_diff = size_diff
+                    best_match = bv_idx
+                    
+                    # If exact match, use it immediately
+                    if size_diff == 0:
+                        break
+    
+    return best_match
+
+
+def _extract_accessor_data(
+    gltf: GLTF2, accessor_idx: int, used_bufferviews: Optional[set] = None
+) -> Optional[np.ndarray]:
     """Extract data from a glTF accessor."""
     if accessor_idx is None or accessor_idx >= len(gltf.accessors):
         return None
 
+    if used_bufferviews is None:
+        used_bufferviews = set()
+
     accessor = gltf.accessors[accessor_idx]
-    buffer_view = gltf.bufferViews[accessor.bufferView]
+    
+    # Handle missing bufferView reference (malformed glTF files)
+    bufferview_idx = accessor.bufferView
+    if bufferview_idx is None:
+        # Attempt heuristic inference
+        bufferview_idx = _infer_bufferview_for_accessor(gltf, accessor_idx, used_bufferviews)
+        if bufferview_idx is not None:
+            print(f"    Info: Inferred bufferView {bufferview_idx} for accessor {accessor_idx}")
+            used_bufferviews.add(bufferview_idx)
+        else:
+            print(f"    Warning: Accessor {accessor_idx} has no bufferView and inference failed")
+            return None
+    
+    buffer_view = gltf.bufferViews[bufferview_idx]
     buffer = gltf.buffers[buffer_view.buffer]
 
     # Get buffer data
